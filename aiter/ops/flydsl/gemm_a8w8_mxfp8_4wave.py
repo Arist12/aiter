@@ -113,21 +113,33 @@ def compile_mxfp8_4wave_gemm(
 
 
 def launch_plan(
-    M: int, N: int, cus: int, xcd_remap: bool
+    M: int, N: int, cus: int, xcd_remap: bool, *, split_first: bool = False
 ) -> list[tuple[tuple, int, int]]:
     """The launches of one GEMM: (tiles, tile_off, n_work) over the 256x256 parent grid's
     index space. One round of ``cus`` parent tiles per launch; a remainder of R <= cus / 2
     parents (a round with idle CUs) runs as one round of sub-tiles instead: 128x128 for
     R <= cus / 4, 128x256 for R <= cus / 2 (amd-kernels measured qkv M 8192: 127 -> 109 us,
     16384: 205 -> 195)."""
-    parents = -(-M // BLOCK_M) * -(-N // BLOCK_N)
+    columns = -(-N // BLOCK_N)
+    parents = -(-M // BLOCK_M) * columns
     r = parents % cus
-    if parents > cus and 0 < r <= cus // 2:
+    # A single 128x256 round fits and more than half the CUs get a full
+    # tile. This implies parents > cus / 4, so the tail below is (2, 4).
+    first = (
+        split_first
+        and xcd_remap
+        and cus == 256
+        and parents <= cus // 2
+        and M // (BLOCK_M // 2) * columns > cus // 2
+    )
+    if first or (parents > cus and 0 < r <= cus // 2):
         tail = (2, 2) if r <= cus // 4 else (2, 4)
         tail_split = (BLOCK_M // (64 * tail[0])) * (BLOCK_N // (64 * tail[1]))
         # a sub-tile launch deals its parents out by XCD, 8 at a time; the parents beyond
         # the grid are dropped by the buffer bounds
         n_tail = (r + 7) // 8 * 8 * tail_split if xcd_remap else r * tail_split
+        if first:
+            return [(tail, 0, n_tail)]
         return [((4, 4), 0, parents - r), (tail, parents - r, n_tail)]
     return [((4, 4), 0, parents)]
 
@@ -228,7 +240,10 @@ def _launch(a, w, c, xs, ws, m, n_tot, k, device, *, xcd_remap, store_nt, **vari
 
     cus = get_cu_num()
     stream = current_stream_arg(device)
-    for tiles, tile_off, n_work in launch_plan(m, n_tot, cus, xcd_remap):
+    split_first = variant.pop("split_first", False)
+    for tiles, tile_off, n_work in launch_plan(
+        m, n_tot, cus, xcd_remap, split_first=split_first
+    ):
         _run_compiled(
             compile_mxfp8_4wave_gemm.lazy(
                 K=k, xcd_remap=xcd_remap, store_nt=store_nt, tiles=tiles, grid_max=cus,
@@ -327,6 +342,9 @@ def flydsl_mxfp8_4wave_gemm(
             XQ.device,
             xcd_remap=xcd_remap,
             store_nt=store_nt,
+            # Dense 32x32 only. Include the XCD padding row beyond the
+            # last parent row in the signed 32-bit A offset bound.
+            split_first=store_nt and (M + 2 * BLOCK_M) * K < _I32_MAX,
             b_scale_32x32=True,
         )
         return Out
